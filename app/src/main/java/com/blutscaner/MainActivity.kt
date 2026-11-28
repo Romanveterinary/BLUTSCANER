@@ -7,8 +7,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -17,10 +15,13 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.ar.sceneform.ux.ArFragment
-import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class ScanMode {
     BLE,
@@ -29,7 +30,8 @@ enum class ScanMode {
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var arFragment: ArFragment
+    private lateinit var cameraPreview: PreviewView
+    private lateinit var radarOverlay: RadarOverlayView
     private lateinit var btnMode: Button
     private lateinit var btnDevices: Button
     private lateinit var btnResetPeaks: Button
@@ -39,20 +41,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvMenuTitle: TextView
     private lateinit var deviceListContainer: LinearLayout
     private lateinit var tvDirectionHint: TextView
-    private lateinit var tvArStatus: TextView
+    private lateinit var tvSensorStatus: TextView
     private lateinit var tvStatusMain: TextView
     private lateinit var signalStrengthBar: ProgressBar
 
+    private lateinit var orientationTracker: OrientationTracker
     private lateinit var bleScanner: BleScanner
     private lateinit var wifiScanner: WifiScanner
-    private lateinit var arBubbleManager: ArBubbleManager
     private lateinit var beepManager: ProximityBeepManager
     private val signalTracker = SignalTracker()
 
-    private val uiHandler = Handler(Looper.getMainLooper())
     private var currentMode: ScanMode = ScanMode.BLE
     private var targetDeviceId: String? = null
-    private var lastFrameTracking: Boolean? = null
+    private var cameraStarted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,17 +61,17 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
 
-        arFragment = supportFragmentManager.findFragmentById(R.id.ar_fragment) as ArFragment
-        arBubbleManager = ArBubbleManager(this, arFragment)
+        orientationTracker = OrientationTracker(this)
         bleScanner = BleScanner(this)
         wifiScanner = WifiScanner(this)
         beepManager = ProximityBeepManager()
 
+        setupOrientationLoop()
         setupScannerCallbacks()
         setupButtons()
-        setupArUpdateLoop()
 
         if (hasRequiredPermissions()) {
+            startCamera()
             startCurrentScanner()
         } else {
             requestRequiredPermissions()
@@ -80,6 +81,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
+        cameraPreview = findViewById(R.id.camera_preview)
+        radarOverlay = findViewById(R.id.radar_overlay)
         btnMode = findViewById(R.id.btn_mode)
         btnDevices = findViewById(R.id.btn_devices)
         btnResetPeaks = findViewById(R.id.btn_reset_peaks)
@@ -89,9 +92,40 @@ class MainActivity : AppCompatActivity() {
         tvMenuTitle = findViewById(R.id.tv_menu_title)
         deviceListContainer = findViewById(R.id.device_list_container)
         tvDirectionHint = findViewById(R.id.tv_direction_hint)
-        tvArStatus = findViewById(R.id.tv_ar_status)
+        tvSensorStatus = findViewById(R.id.tv_sensor_status)
         tvStatusMain = findViewById(R.id.tv_status_main)
         signalStrengthBar = findViewById(R.id.signal_strength_bar)
+    }
+
+    private fun setupOrientationLoop() {
+        if (!orientationTracker.isAvailable) {
+            tvSensorStatus.text = "Гіроскоп/компас недоступний"
+            tvSensorStatus.setTextColor(Color.parseColor("#FFAB40"))
+            return
+        }
+        orientationTracker.onOrientationChanged = { az, pitch ->
+            radarOverlay.updateCameraOrientation(az, pitch)
+            tvSensorStatus.text = "Азимут: ${az.roundToInt()}° · Нахил: ${pitch.roundToInt()}°"
+            renderDirectionHint()
+        }
+    }
+
+    private fun startCamera() {
+        if (cameraStarted) return
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(cameraPreview.surfaceProvider)
+                }
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+                cameraStarted = true
+            } catch (e: Exception) {
+                Toast.makeText(this, "Помилка камери: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
     private fun setupScannerCallbacks() {
@@ -117,8 +151,8 @@ class MainActivity : AppCompatActivity() {
         }
         wifiScanner.onStatusMessage = { msg ->
             runOnUiThread {
-                tvArStatus.text = msg
-                tvArStatus.setTextColor(Color.parseColor("#FFAB40"))
+                tvSensorStatus.text = msg
+                tvSensorStatus.setTextColor(Color.parseColor("#FFAB40"))
             }
         }
     }
@@ -142,7 +176,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnResetPeaks.setOnClickListener {
-            arBubbleManager.clearAll()
+            radarOverlay.clearAll()
             signalTracker.resetPeaksOnly()
             tvDirectionHint.visibility = View.GONE
             updateBottomUi()
@@ -159,26 +193,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupArUpdateLoop() {
-        uiHandler.postDelayed({
-            try {
-                arFragment.arSceneView?.planeRenderer?.isVisible = false
-                arFragment.arSceneView?.scene?.addOnUpdateListener {
-                    val guidance = arBubbleManager.onFrameUpdate(targetDeviceId)
-                    renderGuidanceUi(guidance)
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }, 400)
-    }
-
     private fun switchMode(newMode: ScanMode) {
         stopAllScanners()
         currentMode = newMode
         targetDeviceId = null
         beepManager.stop()
-        arBubbleManager.clearAll()
+        radarOverlay.setTargetId(null)
+        radarOverlay.clearAll()
         signalTracker.clearAll()
         menuPanel.visibility = View.GONE
         tvDirectionHint.visibility = View.GONE
@@ -212,51 +233,44 @@ class MainActivity : AppCompatActivity() {
         val device = update.device
         val displayTitle = getDisplayTitle(device)
 
-        if (update.isNewPeak || (update.qualifiesForAr && !arBubbleManager.hasBubble(id))) {
-            arBubbleManager.placeOrMoveBubble(
+        if (update.isNewPeak || (update.qualifiesForAr && !radarOverlay.hasBubble(id))) {
+            radarOverlay.placeOrMoveBubble(
                 id = id,
-                displayTitle = displayTitle,
+                title = displayTitle,
                 peakRssi = device.peakRssi,
-                androidColorInt = device.colorInt
+                colorInt = device.colorInt,
+                azimuthDeg = orientationTracker.azimuthDeg,
+                pitchDeg = orientationTracker.pitchDeg
             )
         }
 
         if (isTarget) {
             beepManager.updateRssi(device.smoothedRssi)
             updateBottomUi()
+            renderDirectionHint()
         } else if (!isTargetMode) {
             updateBottomUi()
         }
     }
 
-    private fun renderGuidanceUi(guidance: FrameGuidance) {
-        if (lastFrameTracking != guidance.isTracking) {
-            lastFrameTracking = guidance.isTracking
-            if (guidance.isTracking) {
-                tvArStatus.text = "ARCore: простір зафіксовано"
-                tvArStatus.setTextColor(Color.parseColor("#69F0AE"))
-            } else {
-                tvArStatus.text = "ARCore: повільно покрутіть камерою..."
-                tvArStatus.setTextColor(Color.parseColor("#FFD54F"))
-            }
-        }
-
-        if (targetDeviceId == null || guidance.direction == DirectionHint.NONE) {
+    private fun renderDirectionHint() {
+        if (targetDeviceId == null) {
             tvDirectionHint.visibility = View.GONE
             return
         }
 
-        val distStr = String.format(Locale.US, "%.1f м", guidance.distanceMeters)
-        val (text, colorHex) = when (guidance.direction) {
-            DirectionHint.AT_PEAK -> "🎯 ВИ В ТОЧЦІ ПІКУ ($distStr)" to "#00E676"
-            DirectionHint.STRAIGHT -> "⬆ ПРЯМО ДО ПІКУ ($distStr)" to "#00E676"
-            DirectionHint.LEFT -> "⬅ ПІК ЛІВОРУЧ ($distStr)" to "#FFD740"
-            DirectionHint.RIGHT -> "➡ ПІК ПРАВОРУЧ ($distStr)" to "#FFD740"
-            DirectionHint.BEHIND -> "↩ ПІК ПОЗАДУ — РОЗВЕРНІТЬСЯ ($distStr)" to "#FF5252"
+        val hint = radarOverlay.getDirectionHintForTarget()
+        val (text, colorHex) = when (hint) {
+            DirectionHint.STRAIGHT -> "⬆ ПРЯМО ДО ПІКУ" to "#00E676"
+            DirectionHint.LEFT -> "⬅ ПІК ЛІВОРУЧ" to "#FFD740"
+            DirectionHint.RIGHT -> "➡ ПІК ПРАВОРУЧ" to "#FFD740"
+            DirectionHint.BEHIND -> "↩ ПІК ПОЗАДУ — РОЗВЕРНІТЬСЯ" to "#FF5252"
             DirectionHint.NONE -> "" to "#FFFFFF"
         }
 
-        if (text.isNotEmpty()) {
+        if (text.isEmpty()) {
+            tvDirectionHint.visibility = View.GONE
+        } else {
             tvDirectionHint.visibility = View.VISIBLE
             tvDirectionHint.text = text
             tvDirectionHint.setTextColor(Color.parseColor(colorHex))
@@ -296,7 +310,6 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // Нормалізуємо RSSI [-95 .. -35] -> [0 .. 100]
         val percent = ((device.smoothedRssi + 95) * 100 / 60).coerceIn(0, 100)
         signalStrengthBar.progress = percent
     }
@@ -383,15 +396,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun startTargetMode(device: TrackedDevice) {
         targetDeviceId = device.id
-        arBubbleManager.keepOnly(device.id)
+        radarOverlay.setTargetId(device.id)
+        radarOverlay.keepOnly(device.id)
         menuPanel.visibility = View.GONE
         beepManager.start(device.smoothedRssi)
         updateBottomUi()
+        renderDirectionHint()
         Toast.makeText(this, "Фокус: ${getDisplayTitle(device)}", Toast.LENGTH_SHORT).show()
     }
 
     private fun stopTargetMode() {
         targetDeviceId = null
+        radarOverlay.setTargetId(null)
         beepManager.stop()
         tvDirectionHint.visibility = View.GONE
         updateBottomUi()
@@ -409,7 +425,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Зберегти") { _, _ ->
                 val newName = input.text.toString().trim()
                 saveCustomName(device.id, newName)
-                arBubbleManager.updateBubbleLabel(device.id, getDisplayTitle(device), device.peakRssi)
+                radarOverlay.updateBubbleTitle(device.id, getDisplayTitle(device), device.peakRssi)
                 openDeviceListMenu()
             }
             .setNegativeButton("Скасувати", null)
@@ -456,7 +472,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        orientationTracker.start()
         if (hasRequiredPermissions()) {
+            startCamera()
             startCurrentScanner()
         }
         if (targetDeviceId != null) {
@@ -467,12 +485,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        orientationTracker.stop()
         stopAllScanners()
         beepManager.stop()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        orientationTracker.stop()
         stopAllScanners()
         beepManager.release()
     }
@@ -510,6 +530,7 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERMISSION_REQ_CODE) {
             if (hasRequiredPermissions()) {
+                startCamera()
                 startCurrentScanner()
             } else {
                 Toast.makeText(
