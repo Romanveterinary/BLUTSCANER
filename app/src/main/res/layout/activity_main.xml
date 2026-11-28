@@ -3,17 +3,11 @@
     android:id="@+id/main_layout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000">
+    android:background="#0F1115">
 
-    <!-- Жива камера через CameraX -->
-    <androidx.camera.view.PreviewView
-        android:id="@+id/camera_preview"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <!-- Шар бульок та лінії напрямку -->
-    <com.blutscaner.RadarOverlayView
-        android:id="@+id/radar_overlay"
+    <!-- 2D-карта квартири зверху з тепловими плямами та маркерами пристроїв -->
+    <com.blutscaner.HeatmapCanvasView
+        android:id="@+id/heatmap_view"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
@@ -22,7 +16,7 @@
         android:id="@+id/top_controls"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#99000000"
+        android:background="#CC0F1115"
         android:fitsSystemWindows="true"
         android:gravity="center_vertical"
         android:orientation="horizontal"
@@ -34,7 +28,7 @@
             android:layout_height="40dp"
             android:layout_marginEnd="5dp"
             android:layout_weight="1"
-            android:backgroundTint="#1976D2"
+            android:backgroundTint="#00897B"
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:maxLines="1"
@@ -42,7 +36,7 @@
             android:minHeight="0dp"
             android:paddingHorizontal="4dp"
             android:paddingVertical="0dp"
-            android:text="🔵 BLE"
+            android:text="📶 Wi-Fi"
             android:textAllCaps="false"
             android:textColor="#FFFFFF"
             android:textSize="12sp" />
@@ -53,7 +47,7 @@
             android:layout_height="40dp"
             android:layout_marginEnd="5dp"
             android:layout_weight="1.2"
-            android:backgroundTint="#424242"
+            android:backgroundTint="#37474F"
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:maxLines="1"
@@ -67,11 +61,11 @@
             android:textSize="12sp" />
 
         <Button
-            android:id="@+id/btn_reset_peaks"
+            android:id="@+id/btn_reset_map"
             android:layout_width="0dp"
             android:layout_height="40dp"
             android:layout_marginEnd="5dp"
-            android:layout_weight="0.95"
+            android:layout_weight="1"
             android:backgroundTint="#F57C00"
             android:insetTop="0dp"
             android:insetBottom="0dp"
@@ -80,7 +74,7 @@
             android:minHeight="0dp"
             android:paddingHorizontal="4dp"
             android:paddingVertical="0dp"
-            android:text="🔄 Скид"
+            android:text="🔄 Нова"
             android:textAllCaps="false"
             android:textColor="#FFFFFF"
             android:textSize="12sp" />
@@ -113,21 +107,50 @@
             android:textSize="14sp" />
     </LinearLayout>
 
-    <!-- Індикатор напрямку / попередження при пошуку цілі -->
-    <TextView
-        android:id="@+id/tv_direction_hint"
+    <!-- Легенда теплової карти та кнопка центрування -->
+    <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="88dp"
-        android:background="#CC000000"
-        android:paddingHorizontal="16dp"
-        android:paddingVertical="8dp"
-        android:text="⬆ ПРЯМО"
-        android:textColor="#00E676"
-        android:textSize="15sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+        android:layout_gravity="top|start"
+        android:layout_marginStart="10dp"
+        android:layout_marginTop="86dp"
+        android:background="#B3000000"
+        android:orientation="vertical"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="6dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="🔴 Сильний  🟡 Середній  🟣 Слабкий"
+            android:textColor="#E0E0E0"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/tv_steps_info"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="Кроків: 0 · 1 клітинка = 1 м"
+            android:textColor="#90CAF9"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/btn_center_map"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="86dp"
+        android:layout_marginEnd="10dp"
+        android:backgroundTint="#263238"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:padding="0dp"
+        android:text="🎯"
+        android:textSize="18sp" />
 
     <!-- Висувна панель списку пристроїв -->
     <LinearLayout
@@ -136,8 +159,8 @@
         android:layout_height="match_parent"
         android:layout_marginHorizontal="16dp"
         android:layout_marginTop="84dp"
-        android:layout_marginBottom="120dp"
-        android:background="#EB121212"
+        android:layout_marginBottom="100dp"
+        android:background="#F212161E"
         android:orientation="vertical"
         android:padding="14dp"
         android:visibility="gone">
@@ -147,7 +170,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
-            android:text="Знайдені пристрої (найближчі зверху):"
+            android:text="Оберіть мережу або пристрій:"
             android:textColor="#FFFFFF"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -181,33 +204,19 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:background="#B3000000"
+        android:background="#CC0F1115"
         android:orientation="vertical"
         android:paddingHorizontal="14dp"
         android:paddingTop="10dp"
         android:paddingBottom="18dp">
 
-        <Button
-            android:id="@+id/btn_bearing_scan"
-            android:layout_width="match_parent"
-            android:layout_height="40dp"
-            android:layout_marginBottom="8dp"
-            android:backgroundTint="#00897B"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="🧭 Пеленг 360° (покрутіться на місці 5 с)"
-            android:textAllCaps="false"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:visibility="gone" />
-
         <TextView
-            android:id="@+id/tv_sensor_status"
+            android:id="@+id/tv_status_sub"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center"
-            android:text="Сенсори: ініціалізація..."
-            android:textColor="#69F0AE"
+            android:text="Пройдіться по квартирі, щоб зафарбувати карту"
+            android:textColor="#B0BEC5"
             android:textSize="12sp" />
 
         <TextView
@@ -216,7 +225,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:gravity="center"
-            android:text="Радар (BLE)"
+            android:text="Wi-Fi Теплова карта"
             android:textColor="#FFFFFF"
             android:textSize="15sp"
             android:textStyle="bold" />
@@ -229,7 +238,7 @@
             android:layout_marginTop="6dp"
             android:max="100"
             android:progress="0"
-            android:progressTint="#00E676" />
+            android:progressTint="#FF5252" />
     </LinearLayout>
 
 </FrameLayout>

@@ -7,8 +7,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -17,66 +15,41 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import kotlin.math.roundToInt
 
 enum class ScanMode {
-    BLE,
-    WIFI
+    WIFI,
+    BLE
 }
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var cameraPreview: PreviewView
-    private lateinit var radarOverlay: RadarOverlayView
+    private lateinit var heatmapView: HeatmapCanvasView
     private lateinit var btnMode: Button
     private lateinit var btnDevices: Button
-    private lateinit var btnResetPeaks: Button
+    private lateinit var btnResetMap: Button
     private lateinit var btnSound: Button
     private lateinit var btnExit: Button
-    private lateinit var btnBearingScan: Button
+    private lateinit var btnCenterMap: Button
     private lateinit var btnCloseMenu: Button
     private lateinit var menuPanel: LinearLayout
     private lateinit var tvMenuTitle: TextView
     private lateinit var deviceListContainer: LinearLayout
-    private lateinit var tvDirectionHint: TextView
-    private lateinit var tvSensorStatus: TextView
+    private lateinit var tvStepsInfo: TextView
+    private lateinit var tvStatusSub: TextView
     private lateinit var tvStatusMain: TextView
     private lateinit var signalStrengthBar: ProgressBar
 
-    private lateinit var orientationTracker: OrientationTracker
+    private lateinit var pdrTracker: PdrTracker
     private lateinit var bleScanner: BleScanner
     private lateinit var wifiScanner: WifiScanner
     private lateinit var beepManager: ProximityBeepManager
     private val signalTracker = SignalTracker()
 
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private var currentMode: ScanMode = ScanMode.BLE
+    private var currentMode: ScanMode = ScanMode.WIFI
     private var targetDeviceId: String? = null
-    private var cameraStarted = false
-
-    // Стан кругового Пеленгу 360° (12 секторів по 30°)
-    private var isBearingScanning = false
-    private var bearingSecondsLeft = 0
-    private val bearingSectors = Array(12) { mutableListOf<Int>() }
-
-    private val bearingTickRunnable = object : Runnable {
-        override fun run() {
-            if (!isBearingScanning) return
-            bearingSecondsLeft--
-            if (bearingSecondsLeft > 0) {
-                btnBearingScan.text = "🧭 Крутіться на 360° (телефон біля грудей)... ${bearingSecondsLeft}с"
-                uiHandler.postDelayed(this, 1000L)
-            } else {
-                finishBearingScan()
-            }
-        }
-    }
+    private var connectedWifiId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,17 +57,16 @@ class MainActivity : AppCompatActivity() {
 
         bindViews()
 
-        orientationTracker = OrientationTracker(this)
+        pdrTracker = PdrTracker(this)
         bleScanner = BleScanner(this)
         wifiScanner = WifiScanner(this)
         beepManager = ProximityBeepManager()
 
-        setupOrientationLoop()
+        setupPdrCallbacks()
         setupScannerCallbacks()
         setupButtons()
 
         if (hasRequiredPermissions()) {
-            startCamera()
             startCurrentScanner()
         } else {
             requestRequiredPermissions()
@@ -104,53 +76,30 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
-        cameraPreview = findViewById(R.id.camera_preview)
-        radarOverlay = findViewById(R.id.radar_overlay)
+        heatmapView = findViewById(R.id.heatmap_view)
         btnMode = findViewById(R.id.btn_mode)
         btnDevices = findViewById(R.id.btn_devices)
-        btnResetPeaks = findViewById(R.id.btn_reset_peaks)
+        btnResetMap = findViewById(R.id.btn_reset_map)
         btnSound = findViewById(R.id.btn_sound)
         btnExit = findViewById(R.id.btn_exit)
-        btnBearingScan = findViewById(R.id.btn_bearing_scan)
+        btnCenterMap = findViewById(R.id.btn_center_map)
         btnCloseMenu = findViewById(R.id.btn_close_menu)
         menuPanel = findViewById(R.id.menu_panel)
         tvMenuTitle = findViewById(R.id.tv_menu_title)
         deviceListContainer = findViewById(R.id.device_list_container)
-        tvDirectionHint = findViewById(R.id.tv_direction_hint)
-        tvSensorStatus = findViewById(R.id.tv_sensor_status)
+        tvStepsInfo = findViewById(R.id.tv_steps_info)
+        tvStatusSub = findViewById(R.id.tv_status_sub)
         tvStatusMain = findViewById(R.id.tv_status_main)
         signalStrengthBar = findViewById(R.id.signal_strength_bar)
     }
 
-    private fun setupOrientationLoop() {
-        if (!orientationTracker.isAvailable) {
-            tvSensorStatus.text = "Гіроскоп/компас недоступний"
-            tvSensorStatus.setTextColor(Color.parseColor("#FFAB40"))
-            return
-        }
-        orientationTracker.onOrientationChanged = { az, pitch ->
-            radarOverlay.updateCameraOrientation(az, pitch)
-            tvSensorStatus.text = "Азимут: ${az.roundToInt()}° · Нахил: ${pitch.roundToInt()}°"
-            renderDirectionHint()
-        }
-    }
-
-    private fun startCamera() {
-        if (cameraStarted) return
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            try {
-                val cameraProvider = cameraProviderFuture.get()
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(cameraPreview.surfaceProvider)
-                }
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
-                cameraStarted = true
-            } catch (e: Exception) {
-                Toast.makeText(this, "Помилка камери: ${e.message}", Toast.LENGTH_LONG).show()
+    private fun setupPdrCallbacks() {
+        pdrTracker.onPoseUpdated = { x, y, headingDeg, steps, stepped ->
+            heatmapView.updateUserPose(x, y, headingDeg, stepped)
+            if (stepped) {
+                tvStepsInfo.text = "Кроків: $steps · 1 клітинка = 1 м"
             }
-        }, ContextCompat.getMainExecutor(this))
+        }
     }
 
     private fun setupScannerCallbacks() {
@@ -170,21 +119,24 @@ class MainActivity : AppCompatActivity() {
         wifiScanner.onNetworkDetected = { id, classified, rssi ->
             runOnUiThread {
                 if (currentMode == ScanMode.WIFI) {
+                    if (classified.icon == "📶") {
+                        connectedWifiId = id
+                    }
                     onSignalReceived(id, classified, rssi)
                 }
             }
         }
         wifiScanner.onStatusMessage = { msg ->
             runOnUiThread {
-                tvSensorStatus.text = msg
-                tvSensorStatus.setTextColor(Color.parseColor("#FFAB40"))
+                tvStatusSub.text = msg
+                tvStatusSub.setTextColor(Color.parseColor("#FFAB40"))
             }
         }
     }
 
     private fun setupButtons() {
         btnMode.setOnClickListener {
-            val nextMode = if (currentMode == ScanMode.BLE) ScanMode.WIFI else ScanMode.BLE
+            val nextMode = if (currentMode == ScanMode.WIFI) ScanMode.BLE else ScanMode.WIFI
             switchMode(nextMode)
         }
 
@@ -200,13 +152,17 @@ class MainActivity : AppCompatActivity() {
             menuPanel.visibility = View.GONE
         }
 
-        btnResetPeaks.setOnClickListener {
-            cancelBearingScan()
-            radarOverlay.clearAll()
+        btnResetMap.setOnClickListener {
+            pdrTracker.resetOrigin()
+            heatmapView.clearAll()
             signalTracker.resetPeaksOnly()
-            tvDirectionHint.visibility = View.GONE
+            tvStepsInfo.text = "Кроків: 0 · 1 клітинка = 1 м"
             updateBottomUi()
-            Toast.makeText(this, "Піки та бульки скинуто", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Нова карта — пройдіться по кімнаті", Toast.LENGTH_SHORT).show()
+        }
+
+        btnCenterMap.setOnClickListener {
+            heatmapView.centerOnUser()
         }
 
         btnSound.setOnClickListener {
@@ -219,94 +175,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnExit.setOnClickListener {
-            cancelBearingScan()
-            orientationTracker.stop()
+            pdrTracker.stop()
             stopAllScanners()
             beepManager.release()
             finishAffinity()
         }
-
-        btnBearingScan.setOnClickListener {
-            if (isBearingScanning) {
-                cancelBearingScan()
-            } else {
-                startBearingScan()
-            }
-        }
-    }
-
-    private fun startBearingScan() {
-        if (targetDeviceId == null) return
-        bearingSectors.forEach { it.clear() }
-        isBearingScanning = true
-        bearingSecondsLeft = 5
-        btnBearingScan.setBackgroundColor(Color.parseColor("#E65100"))
-        btnBearingScan.text = "🧭 Крутіться на 360° (телефон біля грудей)... 5с"
-        uiHandler.removeCallbacks(bearingTickRunnable)
-        uiHandler.postDelayed(bearingTickRunnable, 1000L)
-    }
-
-    private fun finishBearingScan() {
-        isBearingScanning = false
-        btnBearingScan.setBackgroundColor(Color.parseColor("#00897B"))
-        btnBearingScan.text = "🧭 Пеленг 360° (покрутіться на місці 5 с)"
-
-        val tId = targetDeviceId ?: return
-        var bestSector = -1
-        var bestAvg = Double.NEGATIVE_INFINITY
-
-        for (i in bearingSectors.indices) {
-            val list = bearingSectors[i]
-            if (list.isNotEmpty()) {
-                val avg = list.average()
-                if (avg > bestAvg) {
-                    bestAvg = avg
-                    bestSector = i
-                }
-            }
-        }
-
-        if (bestSector == -1) {
-            Toast.makeText(this, "Сигнал цілі не зафіксовано. Спробуйте ще раз.", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val bestAzimuth = bestSector * 30f + 15f
-        radarOverlay.setVerifiedBearing(tId, bestAzimuth, 0f)
-        renderDirectionHint()
-        Toast.makeText(
-            this,
-            "Пеленг знайдено: ${bestAzimuth.roundToInt()}° (${bestAvg.roundToInt()} dBm)",
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    private fun cancelBearingScan() {
-        isBearingScanning = false
-        uiHandler.removeCallbacks(bearingTickRunnable)
-        btnBearingScan.setBackgroundColor(Color.parseColor("#00897B"))
-        btnBearingScan.text = "🧭 Пеленг 360° (покрутіться на місці 5 с)"
     }
 
     private fun switchMode(newMode: ScanMode) {
-        cancelBearingScan()
         stopAllScanners()
         currentMode = newMode
         targetDeviceId = null
+        connectedWifiId = null
         beepManager.stop()
-        radarOverlay.setTargetId(null)
-        radarOverlay.clearAll()
         signalTracker.clearAll()
+        pdrTracker.resetOrigin()
+        heatmapView.clearAll()
         menuPanel.visibility = View.GONE
-        tvDirectionHint.visibility = View.GONE
-        btnBearingScan.visibility = View.GONE
+        tvStepsInfo.text = "Кроків: 0 · 1 клітинка = 1 м"
 
-        if (currentMode == ScanMode.BLE) {
-            btnMode.text = "🔵 BLE"
-            btnMode.setBackgroundColor(Color.parseColor("#1976D2"))
-        } else {
+        if (currentMode == ScanMode.WIFI) {
             btnMode.text = "📶 Wi-Fi"
             btnMode.setBackgroundColor(Color.parseColor("#00897B"))
+            tvStatusSub.text = "Пройдіться по квартирі — зафарбує сигнал вашого Wi-Fi"
+            tvStatusSub.setTextColor(Color.parseColor("#B0BEC5"))
+        } else {
+            btnMode.text = "🔵 BLE"
+            btnMode.setBackgroundColor(Color.parseColor("#1976D2"))
+            tvStatusSub.text = "Пройдіться по кімнаті — маркери стануть у точках піку"
+            tvStatusSub.setTextColor(Color.parseColor("#B0BEC5"))
         }
 
         updateBottomUi()
@@ -329,109 +226,64 @@ class MainActivity : AppCompatActivity() {
 
         val device = update.device
         val displayTitle = getDisplayTitle(device)
+        val ux = pdrTracker.xMeters
+        val uy = pdrTracker.yMeters
 
-        // Запис секторів під час кругового Пеленгу 360°
-        if (isTarget && isBearingScanning) {
-            val sector = ((orientationTracker.azimuthDeg / 30f).toInt()).coerceIn(0, 11)
-            bearingSectors[sector].add(rssi)
+        // 1. Теплова пляма (червона -> жовта -> фіолетова):
+        //    - у режимі фокусу малюємо пляму обраного пристрою (Wi-Fi або BLE)
+        //    - у режимі Wi-Fi без фокусу автоматично малюємо пляму підключеного роутера
+        val shouldPaintHeat = when {
+            isTargetMode -> isTarget
+            currentMode == ScanMode.WIFI -> (id == connectedWifiId)
+            else -> false
+        }
+        if (shouldPaintHeat) {
+            heatmapView.addHeatSample(ux, uy, device.smoothedRssi)
         }
 
-        // Оновлюємо живий розмір бульки щоразу від ПОТОЧНОГО сигналу
-        if (update.qualifiesForAr || radarOverlay.hasBubble(id)) {
-            radarOverlay.updateBubbleSignal(
+        // 2. Піковий маркер на 2D-карті в реальній точці маршруту (ux, uy)
+        if (update.isNewPeak) {
+            heatmapView.upsertMarker(
                 id = id,
                 title = displayTitle,
-                currentRssi = device.smoothedRssi,
                 peakRssi = device.peakRssi,
                 colorInt = device.colorInt,
-                azimuthDeg = orientationTracker.azimuthDeg,
-                pitchDeg = orientationTracker.pitchDeg,
-                movePositionToCurrentView = !isTargetMode && update.isNewPeak
+                x = ux,
+                y = uy
             )
         }
 
         if (isTarget) {
             beepManager.updateRssi(device.smoothedRssi)
-            updateBottomUi()
-            renderDirectionHint()
-        } else if (!isTargetMode) {
-            updateBottomUi()
         }
-    }
-
-    private fun renderDirectionHint() {
-        val tId = targetDeviceId
-        if (tId == null) {
-            tvDirectionHint.visibility = View.GONE
-            return
-        }
-
-        val device = signalTracker.getDevice(tId)
-
-        // Пріоритет 1: якщо сигнал зараз реально ПАДАЄ — чесно попереджаємо, щоб не йти 20 м не туди!
-        if (!isBearingScanning && device?.trend == SignalTrend.COLDER) {
-            tvDirectionHint.visibility = View.VISIBLE
-            tvDirectionHint.text = "↩ ВІДДАЛЯЄШСЯ! РОЗВЕРНИСЬ"
-            tvDirectionHint.setTextColor(Color.parseColor("#FF5252"))
-            return
-        }
-
-        // Пріоритет 2: якщо зроблено Пеленг 360° — показуємо напрямок по компасу
-        val hint = radarOverlay.getDirectionHintForTarget()
-        if (hint != DirectionHint.NONE) {
-            val (text, colorHex) = when (hint) {
-                DirectionHint.STRAIGHT -> "⬆ ПРЯМО ЗА ПЕЛЕНГОМ" to "#00E676"
-                DirectionHint.LEFT -> "⬅ ПОВЕРНИ ЛІВОРУЧ" to "#FFD740"
-                DirectionHint.RIGHT -> "➡ ПОВЕРНИ ПРАВОРУЧ" to "#FFD740"
-                DirectionHint.BEHIND -> "↩ ПЕЛЕНГ ПОЗАДУ — РОЗВЕРНИСЬ" to "#FF5252"
-                DirectionHint.NONE -> "" to "#FFFFFF"
-            }
-            tvDirectionHint.visibility = View.VISIBLE
-            tvDirectionHint.text = text
-            tvDirectionHint.setTextColor(Color.parseColor(colorHex))
-            return
-        }
-
-        // Пріоритет 3: без пеленгу — чесна підказка по тренду
-        if (device?.trend == SignalTrend.WARMER) {
-            tvDirectionHint.visibility = View.VISIBLE
-            tvDirectionHint.text = "⬆ ТЕПЛІШЕ — ПРАВИЛЬНИЙ НАПРЯМОК"
-            tvDirectionHint.setTextColor(Color.parseColor("#00E676"))
-        } else {
-            tvDirectionHint.visibility = View.GONE
-        }
+        updateBottomUi()
     }
 
     private fun updateBottomUi() {
-        val targetId = targetDeviceId
-        if (targetId == null) {
+        val focusId = targetDeviceId ?: if (currentMode == ScanMode.WIFI) connectedWifiId else null
+        val device = focusId?.let { signalTracker.getDevice(it) }
+
+        if (device == null) {
             val count = signalTracker.getSortedDevices().size
-            val modeLabel = if (currentMode == ScanMode.BLE) "BLE" else "Wi-Fi"
-            tvStatusMain.text = "Радар ($modeLabel) · Знайдено: $count"
+            val modeLabel = if (currentMode == ScanMode.WIFI) "Wi-Fi" else "BLE"
+            tvStatusMain.text = "2D Карта ($modeLabel) · Знайдено: $count"
             tvStatusMain.setTextColor(Color.WHITE)
             signalStrengthBar.progress = 0
             return
         }
 
-        val device = signalTracker.getDevice(targetId)
-        if (device == null) {
-            tvStatusMain.text = "Пошук цілі..."
-            signalStrengthBar.progress = 0
-            return
-        }
-
         val trendText = when (device.trend) {
-            SignalTrend.WARMER -> " · ТЕПЛІШЕ ↑"
-            SignalTrend.COLDER -> " · ХОЛОДНІШЕ ↓"
+            SignalTrend.WARMER -> " · СИЛЬНІШЕ ↑"
+            SignalTrend.COLDER -> " · СЛАБШЕ ↓"
             SignalTrend.STABLE -> ""
         }
         val title = getDisplayTitle(device)
         tvStatusMain.text = "$title\nЗараз: ${device.smoothedRssi} dBm | Пік: ${device.peakRssi} dBm$trendText"
         tvStatusMain.setTextColor(
-            when (device.trend) {
-                SignalTrend.WARMER -> Color.parseColor("#00E676")
-                SignalTrend.COLDER -> Color.parseColor("#FF5252")
-                SignalTrend.STABLE -> Color.WHITE
+            when {
+                device.smoothedRssi >= -50 -> Color.parseColor("#FF5252") // Червоний — сильний
+                device.smoothedRssi >= -68 -> Color.parseColor("#FFD600") // Жовтий — середній
+                else -> Color.parseColor("#CE93D8")                        // Фіолетовий — слабкий
             }
         )
 
@@ -443,12 +295,12 @@ class MainActivity : AppCompatActivity() {
         menuPanel.visibility = View.VISIBLE
         deviceListContainer.removeAllViews()
 
-        val modeTitle = if (currentMode == ScanMode.BLE) "Bluetooth пристрої" else "Wi-Fi мережі"
+        val modeTitle = if (currentMode == ScanMode.WIFI) "Wi-Fi мережі" else "Bluetooth пристрої"
         tvMenuTitle.text = "$modeTitle (найближчі зверху):"
 
         if (targetDeviceId != null) {
             val exitTargetBtn = Button(this).apply {
-                text = "❌ Вийти з режиму пошуку (показати всі)"
+                text = "❌ Скинути фокус (показати всі)"
                 isAllCaps = false
                 setBackgroundColor(Color.parseColor("#C62828"))
                 setTextColor(Color.WHITE)
@@ -467,7 +319,7 @@ class MainActivity : AppCompatActivity() {
         val sorted = signalTracker.getSortedDevices()
         if (sorted.isEmpty()) {
             val emptyTv = TextView(this).apply {
-                text = "Поки нічого не знайдено. Перевірте Bluetooth/Wi-Fi та GPS."
+                text = "Поки нічого не знайдено. Перевірте Wi-Fi / Bluetooth та Локацію."
                 setTextColor(Color.LTGRAY)
                 textSize = 14f
                 setPadding(8, 12, 8, 12)
@@ -490,7 +342,7 @@ class MainActivity : AppCompatActivity() {
                     setBackgroundColor(Color.parseColor("#2E7D32"))
                     setTextColor(Color.WHITE)
                 } else {
-                    setBackgroundColor(Color.parseColor("#262626"))
+                    setBackgroundColor(Color.parseColor("#262B36"))
                     setTextColor(device.colorInt)
                 }
                 layoutParams = LinearLayout.LayoutParams(
@@ -506,7 +358,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showDeviceActionDialog(device: TrackedDevice) {
         val title = getDisplayTitle(device)
-        val actions = arrayOf("🎯 Шукати цей пристрій", "✏️ Перейменувати")
+        val actions = arrayOf("🔥 Теплова карта / Пошук цього пристрою", "✏️ Перейменувати")
         AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(actions) { _, which ->
@@ -520,36 +372,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startTargetMode(device: TrackedDevice) {
-        cancelBearingScan()
         targetDeviceId = device.id
-        radarOverlay.setTargetId(device.id)
-        radarOverlay.keepOnly(device.id)
-        // Одразу показуємо живу бульку цілі з актуальним RSSI
-        radarOverlay.updateBubbleSignal(
-            id = device.id,
-            title = getDisplayTitle(device),
-            currentRssi = device.smoothedRssi,
-            peakRssi = device.peakRssi,
-            colorInt = device.colorInt,
-            azimuthDeg = orientationTracker.azimuthDeg,
-            pitchDeg = orientationTracker.pitchDeg,
-            movePositionToCurrentView = false
-        )
+        heatmapView.clearHeatmapOnly()
+        heatmapView.keepOnlyMarker(device.id)
+        heatmapView.addHeatSample(pdrTracker.xMeters, pdrTracker.yMeters, device.smoothedRssi)
         menuPanel.visibility = View.GONE
-        btnBearingScan.visibility = View.VISIBLE
         beepManager.start(device.smoothedRssi)
+        tvStatusSub.text = "Теплова карта для: ${getDisplayTitle(device)}"
+        tvStatusSub.setTextColor(Color.parseColor("#80CBC4"))
         updateBottomUi()
-        renderDirectionHint()
-        Toast.makeText(this, "Фокус: ${getDisplayTitle(device)}", Toast.LENGTH_SHORT).show()
     }
 
     private fun stopTargetMode() {
-        cancelBearingScan()
         targetDeviceId = null
-        radarOverlay.setTargetId(null)
-        btnBearingScan.visibility = View.GONE
+        heatmapView.clearHeatmapOnly()
         beepManager.stop()
-        tvDirectionHint.visibility = View.GONE
+        tvStatusSub.text = if (currentMode == ScanMode.WIFI) {
+            "Пройдіться по квартирі — зафарбує сигнал вашого Wi-Fi"
+        } else {
+            "Пройдіться по кімнаті — маркери стануть у точках піку"
+        }
+        tvStatusSub.setTextColor(Color.parseColor("#B0BEC5"))
         updateBottomUi()
     }
 
@@ -557,7 +400,7 @@ class MainActivity : AppCompatActivity() {
         val saved = getSavedCustomName(device.id)
         val input = EditText(this).apply {
             setText(saved ?: "")
-            hint = "Наприклад: Мій браслет"
+            hint = "Наприклад: Домашній роутер / Браслет"
         }
         AlertDialog.Builder(this)
             .setTitle("Перейменувати (${device.id.takeLast(5)})")
@@ -565,7 +408,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Зберегти") { _, _ ->
                 val newName = input.text.toString().trim()
                 saveCustomName(device.id, newName)
-                radarOverlay.updateBubbleTitle(device.id, getDisplayTitle(device))
+                heatmapView.updateMarkerTitle(device.id, getDisplayTitle(device))
                 openDeviceListMenu()
             }
             .setNegativeButton("Скасувати", null)
@@ -596,12 +439,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCurrentScanner() {
-        if (currentMode == ScanMode.BLE) {
-            wifiScanner.stop()
-            bleScanner.start()
-        } else {
+        if (currentMode == ScanMode.WIFI) {
             bleScanner.stop()
             wifiScanner.start()
+        } else {
+            wifiScanner.stop()
+            bleScanner.start()
         }
     }
 
@@ -612,9 +455,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        orientationTracker.start()
+        pdrTracker.start()
         if (hasRequiredPermissions()) {
-            startCamera()
             startCurrentScanner()
         }
         if (targetDeviceId != null) {
@@ -625,22 +467,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        cancelBearingScan()
-        orientationTracker.stop()
+        pdrTracker.stop()
         stopAllScanners()
         beepManager.stop()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        cancelBearingScan()
-        orientationTracker.stop()
+        pdrTracker.stop()
         stopAllScanners()
         beepManager.release()
     }
 
     private fun hasRequiredPermissions(): Boolean {
-        val cam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val loc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val bt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
@@ -648,15 +487,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
-        return cam && loc && bt
+        return loc && bt
     }
 
     private fun requestRequiredPermissions() {
         val perms = mutableListOf(
-            Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            perms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_SCAN)
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -671,13 +512,15 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERMISSION_REQ_CODE) {
+            // Перезапускаємо крокомір, якщо користувач щойно надав ACTIVITY_RECOGNITION
+            pdrTracker.stop()
+            pdrTracker.start()
             if (hasRequiredPermissions()) {
-                startCamera()
                 startCurrentScanner()
             } else {
                 Toast.makeText(
                     this,
-                    "Надайте дозволи Камери, Локації та Bluetooth для роботи сканера",
+                    "Надайте дозволи Локації та Bluetooth для роботи сканера",
                     Toast.LENGTH_LONG
                 ).show()
             }
