@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -36,6 +38,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnDevices: Button
     private lateinit var btnResetPeaks: Button
     private lateinit var btnSound: Button
+    private lateinit var btnExit: Button
+    private lateinit var btnBearingScan: Button
     private lateinit var btnCloseMenu: Button
     private lateinit var menuPanel: LinearLayout
     private lateinit var tvMenuTitle: TextView
@@ -51,9 +55,28 @@ class MainActivity : AppCompatActivity() {
     private lateinit var beepManager: ProximityBeepManager
     private val signalTracker = SignalTracker()
 
+    private val uiHandler = Handler(Looper.getMainLooper())
     private var currentMode: ScanMode = ScanMode.BLE
     private var targetDeviceId: String? = null
     private var cameraStarted = false
+
+    // Стан кругового Пеленгу 360° (12 секторів по 30°)
+    private var isBearingScanning = false
+    private var bearingSecondsLeft = 0
+    private val bearingSectors = Array(12) { mutableListOf<Int>() }
+
+    private val bearingTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isBearingScanning) return
+            bearingSecondsLeft--
+            if (bearingSecondsLeft > 0) {
+                btnBearingScan.text = "🧭 Крутіться на 360° (телефон біля грудей)... ${bearingSecondsLeft}с"
+                uiHandler.postDelayed(this, 1000L)
+            } else {
+                finishBearingScan()
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,6 +110,8 @@ class MainActivity : AppCompatActivity() {
         btnDevices = findViewById(R.id.btn_devices)
         btnResetPeaks = findViewById(R.id.btn_reset_peaks)
         btnSound = findViewById(R.id.btn_sound)
+        btnExit = findViewById(R.id.btn_exit)
+        btnBearingScan = findViewById(R.id.btn_bearing_scan)
         btnCloseMenu = findViewById(R.id.btn_close_menu)
         menuPanel = findViewById(R.id.menu_panel)
         tvMenuTitle = findViewById(R.id.tv_menu_title)
@@ -176,6 +201,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnResetPeaks.setOnClickListener {
+            cancelBearingScan()
             radarOverlay.clearAll()
             signalTracker.resetPeaksOnly()
             tvDirectionHint.visibility = View.GONE
@@ -191,9 +217,79 @@ class MainActivity : AppCompatActivity() {
                 if (newState) Color.parseColor("#388E3C") else Color.parseColor("#616161")
             )
         }
+
+        btnExit.setOnClickListener {
+            cancelBearingScan()
+            orientationTracker.stop()
+            stopAllScanners()
+            beepManager.release()
+            finishAffinity()
+        }
+
+        btnBearingScan.setOnClickListener {
+            if (isBearingScanning) {
+                cancelBearingScan()
+            } else {
+                startBearingScan()
+            }
+        }
+    }
+
+    private fun startBearingScan() {
+        if (targetDeviceId == null) return
+        bearingSectors.forEach { it.clear() }
+        isBearingScanning = true
+        bearingSecondsLeft = 5
+        btnBearingScan.setBackgroundColor(Color.parseColor("#E65100"))
+        btnBearingScan.text = "🧭 Крутіться на 360° (телефон біля грудей)... 5с"
+        uiHandler.removeCallbacks(bearingTickRunnable)
+        uiHandler.postDelayed(bearingTickRunnable, 1000L)
+    }
+
+    private fun finishBearingScan() {
+        isBearingScanning = false
+        btnBearingScan.setBackgroundColor(Color.parseColor("#00897B"))
+        btnBearingScan.text = "🧭 Пеленг 360° (покрутіться на місці 5 с)"
+
+        val tId = targetDeviceId ?: return
+        var bestSector = -1
+        var bestAvg = Double.NEGATIVE_INFINITY
+
+        for (i in bearingSectors.indices) {
+            val list = bearingSectors[i]
+            if (list.isNotEmpty()) {
+                val avg = list.average()
+                if (avg > bestAvg) {
+                    bestAvg = avg
+                    bestSector = i
+                }
+            }
+        }
+
+        if (bestSector == -1) {
+            Toast.makeText(this, "Сигнал цілі не зафіксовано. Спробуйте ще раз.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val bestAzimuth = bestSector * 30f + 15f
+        radarOverlay.setVerifiedBearing(tId, bestAzimuth, 0f)
+        renderDirectionHint()
+        Toast.makeText(
+            this,
+            "Пеленг знайдено: ${bestAzimuth.roundToInt()}° (${bestAvg.roundToInt()} dBm)",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun cancelBearingScan() {
+        isBearingScanning = false
+        uiHandler.removeCallbacks(bearingTickRunnable)
+        btnBearingScan.setBackgroundColor(Color.parseColor("#00897B"))
+        btnBearingScan.text = "🧭 Пеленг 360° (покрутіться на місці 5 с)"
     }
 
     private fun switchMode(newMode: ScanMode) {
+        cancelBearingScan()
         stopAllScanners()
         currentMode = newMode
         targetDeviceId = null
@@ -203,6 +299,7 @@ class MainActivity : AppCompatActivity() {
         signalTracker.clearAll()
         menuPanel.visibility = View.GONE
         tvDirectionHint.visibility = View.GONE
+        btnBearingScan.visibility = View.GONE
 
         if (currentMode == ScanMode.BLE) {
             btnMode.text = "🔵 BLE"
@@ -233,14 +330,23 @@ class MainActivity : AppCompatActivity() {
         val device = update.device
         val displayTitle = getDisplayTitle(device)
 
-        if (update.isNewPeak || (update.qualifiesForAr && !radarOverlay.hasBubble(id))) {
-            radarOverlay.placeOrMoveBubble(
+        // Запис секторів під час кругового Пеленгу 360°
+        if (isTarget && isBearingScanning) {
+            val sector = ((orientationTracker.azimuthDeg / 30f).toInt()).coerceIn(0, 11)
+            bearingSectors[sector].add(rssi)
+        }
+
+        // Оновлюємо живий розмір бульки щоразу від ПОТОЧНОГО сигналу
+        if (update.qualifiesForAr || radarOverlay.hasBubble(id)) {
+            radarOverlay.updateBubbleSignal(
                 id = id,
                 title = displayTitle,
+                currentRssi = device.smoothedRssi,
                 peakRssi = device.peakRssi,
                 colorInt = device.colorInt,
                 azimuthDeg = orientationTracker.azimuthDeg,
-                pitchDeg = orientationTracker.pitchDeg
+                pitchDeg = orientationTracker.pitchDeg,
+                movePositionToCurrentView = !isTargetMode && update.isNewPeak
             )
         }
 
@@ -254,26 +360,45 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderDirectionHint() {
-        if (targetDeviceId == null) {
+        val tId = targetDeviceId
+        if (tId == null) {
             tvDirectionHint.visibility = View.GONE
             return
         }
 
-        val hint = radarOverlay.getDirectionHintForTarget()
-        val (text, colorHex) = when (hint) {
-            DirectionHint.STRAIGHT -> "⬆ ПРЯМО ДО ПІКУ" to "#00E676"
-            DirectionHint.LEFT -> "⬅ ПІК ЛІВОРУЧ" to "#FFD740"
-            DirectionHint.RIGHT -> "➡ ПІК ПРАВОРУЧ" to "#FFD740"
-            DirectionHint.BEHIND -> "↩ ПІК ПОЗАДУ — РОЗВЕРНІТЬСЯ" to "#FF5252"
-            DirectionHint.NONE -> "" to "#FFFFFF"
+        val device = signalTracker.getDevice(tId)
+
+        // Пріоритет 1: якщо сигнал зараз реально ПАДАЄ — чесно попереджаємо, щоб не йти 20 м не туди!
+        if (!isBearingScanning && device?.trend == SignalTrend.COLDER) {
+            tvDirectionHint.visibility = View.VISIBLE
+            tvDirectionHint.text = "↩ ВІДДАЛЯЄШСЯ! РОЗВЕРНИСЬ"
+            tvDirectionHint.setTextColor(Color.parseColor("#FF5252"))
+            return
         }
 
-        if (text.isEmpty()) {
-            tvDirectionHint.visibility = View.GONE
-        } else {
+        // Пріоритет 2: якщо зроблено Пеленг 360° — показуємо напрямок по компасу
+        val hint = radarOverlay.getDirectionHintForTarget()
+        if (hint != DirectionHint.NONE) {
+            val (text, colorHex) = when (hint) {
+                DirectionHint.STRAIGHT -> "⬆ ПРЯМО ЗА ПЕЛЕНГОМ" to "#00E676"
+                DirectionHint.LEFT -> "⬅ ПОВЕРНИ ЛІВОРУЧ" to "#FFD740"
+                DirectionHint.RIGHT -> "➡ ПОВЕРНИ ПРАВОРУЧ" to "#FFD740"
+                DirectionHint.BEHIND -> "↩ ПЕЛЕНГ ПОЗАДУ — РОЗВЕРНИСЬ" to "#FF5252"
+                DirectionHint.NONE -> "" to "#FFFFFF"
+            }
             tvDirectionHint.visibility = View.VISIBLE
             tvDirectionHint.text = text
             tvDirectionHint.setTextColor(Color.parseColor(colorHex))
+            return
+        }
+
+        // Пріоритет 3: без пеленгу — чесна підказка по тренду
+        if (device?.trend == SignalTrend.WARMER) {
+            tvDirectionHint.visibility = View.VISIBLE
+            tvDirectionHint.text = "⬆ ТЕПЛІШЕ — ПРАВИЛЬНИЙ НАПРЯМОК"
+            tvDirectionHint.setTextColor(Color.parseColor("#00E676"))
+        } else {
+            tvDirectionHint.visibility = View.GONE
         }
     }
 
@@ -395,10 +520,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startTargetMode(device: TrackedDevice) {
+        cancelBearingScan()
         targetDeviceId = device.id
         radarOverlay.setTargetId(device.id)
         radarOverlay.keepOnly(device.id)
+        // Одразу показуємо живу бульку цілі з актуальним RSSI
+        radarOverlay.updateBubbleSignal(
+            id = device.id,
+            title = getDisplayTitle(device),
+            currentRssi = device.smoothedRssi,
+            peakRssi = device.peakRssi,
+            colorInt = device.colorInt,
+            azimuthDeg = orientationTracker.azimuthDeg,
+            pitchDeg = orientationTracker.pitchDeg,
+            movePositionToCurrentView = false
+        )
         menuPanel.visibility = View.GONE
+        btnBearingScan.visibility = View.VISIBLE
         beepManager.start(device.smoothedRssi)
         updateBottomUi()
         renderDirectionHint()
@@ -406,8 +544,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopTargetMode() {
+        cancelBearingScan()
         targetDeviceId = null
         radarOverlay.setTargetId(null)
+        btnBearingScan.visibility = View.GONE
         beepManager.stop()
         tvDirectionHint.visibility = View.GONE
         updateBottomUi()
@@ -417,7 +557,7 @@ class MainActivity : AppCompatActivity() {
         val saved = getSavedCustomName(device.id)
         val input = EditText(this).apply {
             setText(saved ?: "")
-            hint = "Наприклад: Мій годинник"
+            hint = "Наприклад: Мій браслет"
         }
         AlertDialog.Builder(this)
             .setTitle("Перейменувати (${device.id.takeLast(5)})")
@@ -425,7 +565,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Зберегти") { _, _ ->
                 val newName = input.text.toString().trim()
                 saveCustomName(device.id, newName)
-                radarOverlay.updateBubbleTitle(device.id, getDisplayTitle(device), device.peakRssi)
+                radarOverlay.updateBubbleTitle(device.id, getDisplayTitle(device))
                 openDeviceListMenu()
             }
             .setNegativeButton("Скасувати", null)
@@ -485,6 +625,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        cancelBearingScan()
         orientationTracker.stop()
         stopAllScanners()
         beepManager.stop()
@@ -492,6 +633,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelBearingScan()
         orientationTracker.stop()
         stopAllScanners()
         beepManager.release()

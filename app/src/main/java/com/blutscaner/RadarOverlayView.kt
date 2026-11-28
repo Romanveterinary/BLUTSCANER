@@ -25,10 +25,12 @@ class RadarOverlayView @JvmOverloads constructor(
     private data class OverlayBubble(
         val id: String,
         var title: String,
+        var currentRssi: Int,
         var peakRssi: Int,
         val colorInt: Int,
         var azimuthDeg: Float,
-        var pitchDeg: Float
+        var pitchDeg: Float,
+        var hasVerifiedBearing: Boolean = false
     )
 
     private val bubbles = LinkedHashMap<String, OverlayBubble>()
@@ -80,29 +82,63 @@ class RadarOverlayView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun placeOrMoveBubble(
+    /**
+     * Оновлює поточний RSSI (і розмір бульки в реальному часі).
+     * Якщо бульки ще немає — створює її.
+     */
+    fun updateBubbleSignal(
         id: String,
         title: String,
+        currentRssi: Int,
         peakRssi: Int,
         colorInt: Int,
         azimuthDeg: Float,
-        pitchDeg: Float
+        pitchDeg: Float,
+        movePositionToCurrentView: Boolean
     ) {
-        bubbles[id] = OverlayBubble(
-            id = id,
-            title = title,
-            peakRssi = peakRssi,
-            colorInt = colorInt,
-            azimuthDeg = azimuthDeg,
-            pitchDeg = pitchDeg
-        )
+        val existing = bubbles[id]
+        if (existing == null) {
+            bubbles[id] = OverlayBubble(
+                id = id,
+                title = title,
+                currentRssi = currentRssi,
+                peakRssi = peakRssi,
+                colorInt = colorInt,
+                azimuthDeg = azimuthDeg,
+                pitchDeg = pitchDeg,
+                hasVerifiedBearing = false
+            )
+        } else {
+            existing.title = title
+            existing.currentRssi = currentRssi
+            existing.peakRssi = peakRssi
+            // У режимі фокусу НЕ перезаписуємо перевірений пеленг випадковим поглядом
+            if (movePositionToCurrentView && !existing.hasVerifiedBearing) {
+                existing.azimuthDeg = azimuthDeg
+                existing.pitchDeg = pitchDeg
+            }
+        }
         invalidate()
     }
 
-    fun updateBubbleTitle(id: String, title: String, peakRssi: Int) {
+    /**
+     * Задає перевірений напрямок після кругового Пеленгу 360°
+     */
+    fun setVerifiedBearing(id: String, azimuthDeg: Float, pitchDeg: Float = 0f) {
+        val existing = bubbles[id] ?: return
+        existing.azimuthDeg = azimuthDeg
+        existing.pitchDeg = pitchDeg
+        existing.hasVerifiedBearing = true
+        invalidate()
+    }
+
+    fun hasVerifiedBearing(id: String): Boolean {
+        return bubbles[id]?.hasVerifiedBearing == true
+    }
+
+    fun updateBubbleTitle(id: String, title: String) {
         val entry = bubbles[id] ?: return
         entry.title = title
-        entry.peakRssi = peakRssi
         invalidate()
     }
 
@@ -111,7 +147,10 @@ class RadarOverlayView @JvmOverloads constructor(
     fun keepOnly(id: String) {
         val keep = bubbles[id]
         bubbles.clear()
-        if (keep != null) bubbles[id] = keep
+        if (keep != null) {
+            keep.hasVerifiedBearing = false
+            bubbles[id] = keep
+        }
         invalidate()
     }
 
@@ -123,6 +162,9 @@ class RadarOverlayView @JvmOverloads constructor(
     fun getDirectionHintForTarget(): DirectionHint {
         val tId = targetId ?: return DirectionHint.NONE
         val target = bubbles[tId] ?: return DirectionHint.NONE
+        // Без реального Пеленгу 360° не показуємо фейкову стрілку компаса
+        if (!target.hasVerifiedBearing) return DirectionHint.NONE
+
         val dAz = shortestAngleDiff(target.azimuthDeg, cameraAzimuthDeg)
         return when {
             abs(dAz) > 110f -> DirectionHint.BEHIND
@@ -146,34 +188,44 @@ class RadarOverlayView @JvmOverloads constructor(
         }
 
         toDraw.forEach { b ->
-            val dAz = shortestAngleDiff(b.azimuthDeg, cameraAzimuthDeg)
-            val dPitch = b.pitchDeg - cameraPitchDeg
+            val isTarget = (b.id == targetId)
 
-            if (abs(dAz) > HORIZONTAL_FOV * 0.7f || abs(dPitch) > VERTICAL_FOV * 0.7f) {
-                return@forEach
+            val cx: Float
+            val cy: Float
+
+            if (isTarget && !b.hasVerifiedBearing) {
+                // Поки пеленг 360° не зроблено — тримаємо живу бульку цілі по центру екрана,
+                // щоб користувач чітко бачив її ріст/зменшення від відстані
+                cx = halfW
+                cy = halfH
+            } else {
+                val dAz = shortestAngleDiff(b.azimuthDeg, cameraAzimuthDeg)
+                val dPitch = b.pitchDeg - cameraPitchDeg
+
+                if (abs(dAz) > HORIZONTAL_FOV * 0.7f || abs(dPitch) > VERTICAL_FOV * 0.7f) {
+                    return@forEach
+                }
+
+                cx = halfW + (dAz / (HORIZONTAL_FOV / 2f)) * halfW
+                cy = halfH + (dPitch / (VERTICAL_FOV / 2f)) * halfH
             }
 
-            val cx = halfW + (dAz / (HORIZONTAL_FOV / 2f)) * halfW
-            val cy = halfH + (dPitch / (VERTICAL_FOV / 2f)) * halfH
+            // Плавний розмір бульки строго від ПОТОЧНОЇ сили сигналу:
+            // -95 dBm -> 18 px (далеко), -35 dBm -> 114 px (впритул)
+            val norm = ((b.currentRssi + 95).coerceIn(0, 60)) / 60f
+            val radius = 18f + norm * 96f
 
-            val radius = when {
-                b.peakRssi >= -45 -> 54f
-                b.peakRssi >= -60 -> 42f
-                b.peakRssi >= -75 -> 32f
-                else -> 24f
-            }
-
-            // Якщо це ціль у режимі пошуку — малюємо зелену лінію від низу екрана до бульки
-            if (b.id == targetId) {
+            // Зелена лінія до цілі малюється тільки коли є перевірений Пеленг 360°
+            if (isTarget && b.hasVerifiedBearing) {
                 val startX = halfW
-                val startY = height - 220f
+                val startY = height - 260f
                 canvas.drawLine(startX, startY, cx, cy, guideLinePaint)
             }
 
-            // Ореол
+            // Напівпрозорий ореол
             haloPaint.color = b.colorInt
             haloPaint.alpha = 70
-            canvas.drawCircle(cx, cy, radius * 1.45f, haloPaint)
+            canvas.drawCircle(cx, cy, radius * 1.38f, haloPaint)
 
             // Основна булька
             bubblePaint.color = b.colorInt
@@ -181,13 +233,13 @@ class RadarOverlayView @JvmOverloads constructor(
             canvas.drawCircle(cx, cy, radius, bubblePaint)
             canvas.drawCircle(cx, cy, radius, strokePaint)
 
-            // Підпис над булькою
+            // Підпис над булькою (актуальний RSSI + пік)
             val line1 = b.title
-            val line2 = "Пік: ${b.peakRssi} dBm"
+            val line2 = "Зараз: ${b.currentRssi} dBm · Пік: ${b.peakRssi}"
             val textW = maxOf(titlePaint.measureText(line1), subPaint.measureText(line2))
             val padX = 22f
             val boxH = 82f
-            val boxBottom = cy - radius - 14f
+            val boxBottom = (cy - radius - 14f).coerceAtLeast(180f)
             val boxTop = boxBottom - boxH
 
             labelRect.set(
